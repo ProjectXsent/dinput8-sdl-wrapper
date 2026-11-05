@@ -53,6 +53,7 @@
 // Module state + logging
 // ============================================================================
 static char g_dir[MAX_PATH];   // folder containing this DLL, with trailing '\'
+static HMODULE g_self = nullptr;   // this DLL
 
 // ============================================================================
 // Configuration (dinput8_sdl.ini)
@@ -91,6 +92,10 @@ static const SrcName kSrcNames[] = {
 
 static const int kMaxButtons = 32;
 static const char* kDefAxis[6] = { "LeftX", "LeftY", "Triggers", "RightX", "RightY", "None" };
+// DirectInput axis order: X, Y, Z, Rx, Ry, Rz.
+static const char* kAxisKeys[6]   = { "X", "Y", "Z", "Rx", "Ry", "Rz" };   // ini: AxisX, InvertX, ...
+static const char* kAxisLabels[6] = { "X Axis", "Y Axis", "Z Axis",
+                                      "X Rotation", "Y Rotation", "Z Rotation" };   // names the game sees
 static const char* kDefBtn[10] = { "A", "B", "X", "Y", "LeftShoulder", "RightShoulder",
                                    "Back", "Start", "LeftStick", "RightStick" };
 
@@ -179,11 +184,17 @@ static void LoadConfig() {
 
     char key[32];
     for (int i = 0; i < 6; i++) {
-        snprintf(key, sizeof key, "Axis%d", i);
-        GetPrivateProfileStringA("Axes", key, kDefAxis[i], buf, sizeof buf, ini);
+        // Keys are AxisX/AxisY/AxisZ/AxisRx/AxisRy/AxisRz (and Invert...). The older
+        // numbered keys (Axis0..Axis5, Invert0..Invert5) are still read as a fallback.
+        char legacy[32], legacyVal[128];
+        snprintf(legacy, sizeof legacy, "Axis%d", i);
+        GetPrivateProfileStringA("Axes", legacy, kDefAxis[i], legacyVal, sizeof legacyVal, ini);
+        snprintf(key, sizeof key, "Axis%s", kAxisKeys[i]);
+        GetPrivateProfileStringA("Axes", key, legacyVal, buf, sizeof buf, ini);
         g_cfg.axis[i] = ParseSrc(buf, false, key);
-        snprintf(key, sizeof key, "Invert%d", i);
-        g_cfg.invert[i] = I("Axes", key, 0) != 0;
+        snprintf(legacy, sizeof legacy, "Invert%d", i);
+        snprintf(key, sizeof key, "Invert%s", kAxisKeys[i]);
+        g_cfg.invert[i] = I("Axes", key, I("Axes", legacy, 0)) != 0;
     }
 
     int last = -1;
@@ -622,7 +633,7 @@ public:
                 o.dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(i);
                 o.dwFlags = DIDOI_ASPECTPOSITION | (PadHasRumble() ? DIDOI_FFACTUATOR : 0);
                 if (PadHasRumble()) o.dwFFMaxForce = 10000;
-                char nm[32]; snprintf(nm, sizeof nm, "Axis %d", i); PutText(o.tszName, nm);
+                PutText(o.tszName, kAxisLabels[i]);
                 if (cb(&o, ctx) == DIENUM_STOP) return DI_OK;
             }
         }
@@ -897,16 +908,26 @@ static HMODULE LoadRealDInput8() {
     return real;
 }
 
-// Only wrap interfaces requested by the game exe itself. SDL (SDL3.dll, or
-// statically linked into this DLL) may also call DirectInput8Create to enumerate
-// controllers; it must see the real, unfiltered DirectInput.
-static bool CallerIsGameExe(void* addr) {
+// Wrap interfaces requested by anyone except SDL itself. SDL (SDL3.dll, or
+// statically linked into this DLL) calls DirectInput8Create to enumerate
+// controllers; it must see the real, unfiltered DirectInput. Every other caller
+// is treated as the game: the exe, a helper DLL it loaded (launchers, patch
+// DLLs, ASI plugins), or code that belongs to no module at all (unpacked or
+// protected executables).
+static bool CallerIsGame(void* addr) {
     HMODULE m = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)addr, &m))
-        return false;
-    return m == GetModuleHandleA(nullptr);
+                            (LPCSTR)addr, &m)) {
+        Log("DirectInput8Create caller %p is not inside any module: treating it as the game", addr);
+        return true;
+    }
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(m, path, MAX_PATH);
+    bool isSdl = (m == g_self) || (m == GetModuleHandleA("SDL3.dll"));
+    Log("DirectInput8Create caller %p in %s -> %s", addr, path,
+        isSdl ? "SDL, not wrapped" : "wrapping");
+    return !isSdl;
 }
 
 extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid, LPVOID* out, LPUNKNOWN outer) {
@@ -919,7 +940,7 @@ extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid
     if (!fn) return E_FAIL;
 
     HRESULT hr = fn(h, ver, riid, out, outer);
-    bool fromGame = CallerIsGameExe(caller);
+    bool fromGame = CallerIsGame(caller);
     Log("DirectInput8Create ver=%lx hr=%lx fromGame=%d", ver, hr, fromGame ? 1 : 0);
 
     if (SUCCEEDED(hr) && fromGame) {
@@ -934,6 +955,7 @@ extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(h);
+        g_self = h;
         GetModuleFileNameA(h, g_dir, MAX_PATH);
         if (char* s = strrchr(g_dir, '\\')) s[1] = 0;
         LoadConfig();
