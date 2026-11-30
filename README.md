@@ -1,6 +1,6 @@
 # DInput8 SDL Wrapper
 
-A drop-in `dinput8.dll` proxy that presents an [SDL3](https://libsdl.org/) gamepad to a game as a regular DirectInput joystick. Use it to get modern controller support (Xbox, PlayStation, Switch, and anything SDL knows about, with hotplugging and rumble) in games that only speak DirectInput 8.
+A drop-in `dinput8.dll` proxy that presents an [SDL3](https://libsdl.org/) gamepad to a game as a regular DirectInput joystick. Use it to get modern controller support (Xbox, PlayStation, Switch, and anything SDL knows about, with hotplugging and rumble) in games that only use DirectInput 8.
 
 Keyboard and mouse always pass straight through to the real DirectInput; only joystick/gamepad devices are replaced.
 
@@ -11,7 +11,7 @@ Keyboard and mouse always pass straight through to the real DirectInput; only jo
 - Real joystick/gamepad devices can be hidden so the game only sees the SDL pad
 - Fully remappable axes and buttons through an INI file (including triggers as axes or buttons, axis inversion, deadzone)
 - Rumble through DirectInput force feedback (constant, ramp, square, sine, triangle), with strength and per-motor weights
-- Controller otplugging support: the virtual pad can be reported even when no controller is connected
+- Controller hotplugging support: the virtual pad can be reported even when no controller is connected
 - Fixed VID/PID reported to the game, so saved in-game controller settings survive switching physical pads
 - Supports buffered (`GetDeviceData`) and immediate (`GetDeviceState`) input
 - `gamecontrollerdb.txt` support for controllers SDL doesn't map out of the box
