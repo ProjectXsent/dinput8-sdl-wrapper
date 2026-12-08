@@ -212,20 +212,54 @@ static void LoadConfig() {
         g_cfg.rumble, g_cfg.rumbleScale, g_cfg.rumbleLow, g_cfg.rumbleHigh);
 }
 
+// Loaded on first use (from DirectInput8Create), not in DllMain: file I/O under the
+// loader lock is a known deadlock/crash risk.
+static INIT_ONCE g_cfgOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK CfgInit(PINIT_ONCE, PVOID, PVOID*) { LoadConfig(); return TRUE; }
+static void EnsureConfig() { InitOnceExecuteOnce(&g_cfgOnce, CfgInit, nullptr, nullptr); }
+
 // ============================================================================
-// SDL
+// SDL3
+//
+// Laid out in the order SDL3 expects things to happen:
+//   1. Hints              SDL_SetHint (must come BEFORE SDL_Init)
+//   2. Init               SDL_Init(GAMEPAD), then post-init setup
+//   3. Enumerate / open   SDL_GetGamepads, SDL_OpenGamepad (+ joystick diagnostics)
+//   4. Close              SDL_CloseGamepad (SDL_Quit is deliberately never called)
+//   5. Poll               SDL_UpdateGamepads ONCE, then connection check, then (re)open
+//   6. Read state         SDL_GetGamepadAxis / SDL_GetGamepadButton
+//   7. Output             SDL_RumbleGamepad
+//
+// The game calls us from arbitrary threads, so every function that touches g_pad
+// or SDL state takes PadLock (one recursive lock).
 // ============================================================================
 static SDL_Gamepad* g_pad = nullptr;
-static DWORD g_ffGain = 10000;
+static volatile LONG g_padEpoch = 0;   // bumped whenever the pad is lost; invalidates playing effects
 
-static void StopRumble() { if (g_pad) SDL_RumbleGamepad(g_pad, 0, 0, 0); }
+static CRITICAL_SECTION g_padCs;
+static INIT_ONCE g_padCsOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK PadCsInit(PINIT_ONCE, PVOID, PVOID*) { InitializeCriticalSection(&g_padCs); return TRUE; }
+struct PadLock {
+    PadLock() { InitOnceExecuteOnce(&g_padCsOnce, PadCsInit, nullptr, nullptr); EnterCriticalSection(&g_padCs); }
+    ~PadLock() { LeaveCriticalSection(&g_padCs); }
+    PadLock(const PadLock&) = delete;
+    PadLock& operator=(const PadLock&) = delete;
+};
 
-static bool PadHasRumble() {
-    if (!g_cfg.rumble) return false;
-    if (!g_pad) return g_cfg.alwaysPresent;   // placeholder pad: advertise rumble so FF-only enumeration still lists it
-    return SDL_GetBooleanProperty(SDL_GetGamepadProperties(g_pad),
-                                  SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
-}
+// Thread currently inside SDL init/poll. SDL calls DirectInput8Create on that thread;
+// those calls must reach the real DirectInput8, not our wrapper. Only written under PadLock.
+static volatile DWORD g_sdlTid = 0;
+struct SdlThreadScope {
+    DWORD prev;
+    SdlThreadScope() : prev(g_sdlTid) { g_sdlTid = GetCurrentThreadId(); }
+    ~SdlThreadScope() { g_sdlTid = prev; }
+};
+
+static bool PadHasRumble();   // defined with the output functions (7)
+
+// ---------------------------------------------------------------------------
+// 1. Hints
+// ---------------------------------------------------------------------------
 
 // Find every gamecontrollerdb.txt we know about (proxy dir, exe dir, cwd).
 static std::vector<std::string> LoadMappingDBs() {
@@ -251,10 +285,9 @@ static std::vector<std::string> LoadMappingDBs() {
     return found;
 }
 
-static bool SdlInit() {
-    static int state = 0;   // 0 = untried, 1 = ok, -1 = failed
-    if (state) return state > 0;
-
+// Sets every hint SDL needs before SDL_Init. Returns the mapping databases found so
+// the caller can layer the extra ones on after init.
+static std::vector<std::string> SdlSetHints() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 
     // The first gamecontrollerdb.txt found is handed to SDL before init, so
@@ -268,14 +301,29 @@ static bool SdlInit() {
     } else {
         Log("gamecontrollerdb: no gamecontrollerdb.txt found (looked in proxy dir, exe dir, cwd)");
     }
+    return dbs;
+}
 
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+// ---------------------------------------------------------------------------
+// 2. Init, then post-init setup
+// ---------------------------------------------------------------------------
+static bool SdlInit() {
+    static int state = 0;   // 0 = untried, 1 = ok, -1 = failed
+    if (state) return state > 0;
+
+    std::vector<std::string> dbs = SdlSetHints();          // 1. hints first
+
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {                     // 2. init
         Log("SDL_Init failed: %s", SDL_GetError());
         state = -1;
         return false;
     }
     int v = SDL_GetVersion();
     Log("SDL %d.%d.%d initialised", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+
+    // Post-init setup. We poll state ourselves; don't let events pile up in the queue.
+    SDL_SetGamepadEventsEnabled(false);
+    SDL_SetJoystickEventsEnabled(false);
 
     // Any further databases (other folders) are layered on top.
     for (size_t i = 1; i < dbs.size(); i++) {
@@ -288,24 +336,31 @@ static bool SdlInit() {
     return true;
 }
 
-static void SdlPoll() {
-    if (!SdlInit()) return;
-    SDL_UpdateGamepads();
+// ---------------------------------------------------------------------------
+// 3. Enumerate and open
+// ---------------------------------------------------------------------------
 
-    if (g_pad && !SDL_GamepadConnected(g_pad)) {
-        Log("gamepad disconnected");
-        SDL_CloseGamepad(g_pad);
-        g_pad = nullptr;
-    }
-    if (g_pad) return;
-
-    // No pad open: rescan, but not more than twice a second.
-    static DWORD last = 0;
+// Joysticks that SDL sees but has no gamepad mapping for: tell the user the GUID
+// so they can add a line to gamecontrollerdb.txt.
+static void SdlLogUnmappedJoysticks() {
     static int lastJoyCount = -1;
-    DWORD now = GetTickCount();
-    if (last && now - last < 500) return;
-    last = now;
+    int jn = 0;
+    SDL_JoystickID* js = SDL_GetJoysticks(&jn);
+    if (!js) jn = 0;
+    if (jn != lastJoyCount) {
+        lastJoyCount = jn;
+        for (int i = 0; i < jn; i++) {
+            char guid[64];
+            SDL_GUIDToString(SDL_GetJoystickGUIDForID(js[i]), guid, sizeof guid);
+            Log("joystick present but not a mapped gamepad: \"%s\" GUID=%s\n"
+                "  -> add a mapping for this GUID to gamecontrollerdb.txt",
+                SDL_GetJoystickNameForID(js[i]), guid);
+        }
+    }
+    SDL_free(js);
+}
 
+static void SdlOpenPad() {
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (ids && n > 0) {
@@ -321,28 +376,125 @@ static void SdlPoll() {
     }
     SDL_free(ids);
 
-    // Joysticks that SDL sees but has no gamepad mapping for: tell the user the GUID
-    // so they can add a line to gamecontrollerdb.txt.
-    if (!g_pad) {
-        int jn = 0;
-        SDL_JoystickID* js = SDL_GetJoysticks(&jn);
-        if (jn != lastJoyCount) {
-            lastJoyCount = jn;
-            for (int i = 0; i < jn; i++) {
-                char guid[64];
-                SDL_GUIDToString(SDL_GetJoystickGUIDForID(js[i]), guid, sizeof guid);
-                Log("joystick present but not a mapped gamepad: \"%s\" GUID=%s\n"
-                    "  -> add a mapping for this GUID to gamecontrollerdb.txt",
-                    SDL_GetJoystickNameForID(js[i]), guid);
-            }
-        }
-        SDL_free(js);
+    if (!g_pad) SdlLogUnmappedJoysticks();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Close (declared here because SdlPoll uses it)
+// SDL_Quit is never called: DllMain detach runs under the loader lock and the
+// process is going away anyway.
+// ---------------------------------------------------------------------------
+static void SdlClosePad() {
+    if (!g_pad) return;
+    Log("gamepad disconnected");
+    SDL_CloseGamepad(g_pad);
+    g_pad = nullptr;
+    InterlockedIncrement(&g_padEpoch);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Poll: update -> connection check -> (re)open
+// Call once, right before reading state. Hold PadLock across poll + read if the
+// pad must not be closed in between (the lock is recursive).
+// ---------------------------------------------------------------------------
+
+// First poll only: device detection can complete asynchronously, so give it a moment.
+static void SdlStartupDetect() {
+    SdlOpenPad();
+    for (int i = 0; i < 15 && !g_pad; i++) {
+        Sleep(20);
+        SDL_UpdateGamepads();
+        SdlOpenPad();
     }
 }
 
-// {B7A3C1D2-5E4F-4A6B-9C8D-1E2F3A4B5C6D}  (our fake device)
-static const GUID GUID_FakePad =
-    { 0xb7a3c1d2, 0x5e4f, 0x4a6b, { 0x9c, 0x8d, 0x1e, 0x2f, 0x3a, 0x4b, 0x5c, 0x6d } };
+static void SdlPoll() {
+    PadLock lock;
+    SdlThreadScope sdlScope;
+    if (!SdlInit()) return;
+    SDL_UpdateGamepads();                                  // exactly once per poll
+
+    static bool startup = true;
+    if (startup) { startup = false; SdlStartupDetect(); return; }
+
+    if (g_pad && !SDL_GamepadConnected(g_pad))             // unplugged?
+        SdlClosePad();
+    if (g_pad) return;
+
+    // No pad open: rescan, but not more than twice a second.
+    static DWORD last = 0;
+    DWORD now = GetTickCount();
+    if (last && now - last < 500) return;
+    last = now;
+
+    SdlOpenPad();
+}
+
+// Poll, then report whether a pad is open (enumeration / status queries).
+static bool PadConnected() {
+    PadLock lock;
+    SdlPoll();
+    return g_pad != nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Read state (only after SdlPoll(), and only with g_pad open)
+// ---------------------------------------------------------------------------
+
+// Axis source value, 0..1 (0.5 = centre).
+static double SrcAxis(const Src& s) {
+    auto trig = [](SDL_GamepadAxis a) {
+        double t = SDL_GetGamepadAxis(g_pad, a) / 32767.0;
+        return t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+    };
+    switch (s.kind) {
+    case K_AXIS: {
+        double v  = SDL_GetGamepadAxis(g_pad, (SDL_GamepadAxis)s.id) / 32768.0;
+        double dz = g_cfg.stickDeadzone / 100.0, a = fabs(v);
+        v = (a <= dz) ? 0.0 : (v < 0 ? -1.0 : 1.0) * std::min(1.0, (a - dz) / (1.0 - dz));
+        return 0.5 + 0.5 * v;
+    }
+    case K_TRIG:
+        return trig(s.id == 0 ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    case K_TRIGCOMBINED:
+        return 0.5 + (trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) - trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) * 0.5;
+    default:
+        return 0.5;
+    }
+}
+
+static bool SrcButton(const Src& s) {
+    switch (s.kind) {
+    case K_BTN:
+        return SDL_GetGamepadButton(g_pad, (SDL_GamepadButton)s.id);
+    case K_TRIGBTN:
+        return SDL_GetGamepadAxis(g_pad, s.id == 0 ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                                   : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+               >= g_cfg.triggerThreshold * 32767 / 100;
+    default:
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Output (rumble)
+// ---------------------------------------------------------------------------
+static DWORD g_ffGain = 10000;   // DirectInput DIPROP_FFGAIN, applied to every effect
+
+static void PadRumble(Uint16 lo, Uint16 hi, Uint32 ms) {
+    PadLock lock;
+    if (g_pad) SDL_RumbleGamepad(g_pad, lo, hi, ms);
+}
+
+static void StopRumble() { PadRumble(0, 0, 0); }
+
+static bool PadHasRumble() {
+    PadLock lock;
+    if (!g_cfg.rumble) return false;
+    if (!g_pad) return g_cfg.alwaysPresent;   // placeholder pad: advertise rumble so FF-only enumeration still lists it
+    return SDL_GetBooleanProperty(SDL_GetGamepadProperties(g_pad),
+                                  SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+}
 
 // ============================================================================
 // Force feedback effects
@@ -367,6 +519,7 @@ class FakeEffect : public IDirectInputEffect {
     DWORD gain       = 10000;    // per-effect gain, 0..10000
     DWORD durationUs = INFINITE; // DIEFFECT.dwDuration is in microseconds
     DWORD endTick    = 0;        // 0 = not playing
+    LONG  startEpoch = 0;        // g_padEpoch when started; a lost pad ends the effect
     bool  infinite   = false;
 public:
     explicit FakeEffect(REFGUID g) : type(g) {}
@@ -420,14 +573,16 @@ public:
         Uint32 ms = infinite ? 0xFFFFFFFFu
                              : (Uint32)((ULONGLONG)(durationUs / 1000) * (iterations ? iterations : 1));
         endTick = infinite ? 0xFFFFFFFFu : (GetTickCount() + ms);
+        startEpoch = g_padEpoch;
         // SDL has a single rumble slot: the last-started effect wins.
         // Motor weights come from [Rumble] LowMotor / HighMotor in the ini.
-        if (g_pad) SDL_RumbleGamepad(g_pad, lo, hi, ms);
+        PadRumble(lo, hi, ms);
         return DI_OK;
     }
     HRESULT STDMETHODCALLTYPE Stop() override { StopRumble(); endTick = 0; return DI_OK; }
     HRESULT STDMETHODCALLTYPE GetEffectStatus(LPDWORD s) override {
-        bool playing = endTick && (infinite || (LONG)(endTick - GetTickCount()) > 0);
+        bool playing = endTick && startEpoch == g_padEpoch &&
+                       (infinite || (LONG)(endTick - GetTickCount()) > 0);
         *s = playing ? DIEGES_PLAYING : 0;
         return DI_OK;
     }
@@ -439,6 +594,10 @@ public:
 // ============================================================================
 // Fake gamepad device
 // ============================================================================
+// {B7A3C1D2-5E4F-4A6B-9C8D-1E2F3A4B5C6D}  (our fake device)
+static const GUID GUID_FakePad =
+    { 0xb7a3c1d2, 0x5e4f, 0x4a6b, { 0x9c, 0x8d, 0x1e, 0x2f, 0x3a, 0x4b, 0x5c, 0x6d } };
+
 // Copy text into the fixed-size buffers of the ANSI (char) and Unicode (wchar_t)
 // DirectInput structures.
 template <size_t N> static void PutText(char (&d)[N], const char* s) {
@@ -488,41 +647,6 @@ template <> struct DIT<true> {
     static const IID& DevIid() { return IID_IDirectInputDevice8W; }
     static const IID& DI8Iid() { return IID_IDirectInput8W; }
 };
-
-// Axis source value, 0..1 (0.5 = centre). Only call with g_pad open.
-static double SrcAxis(const Src& s) {
-    auto trig = [](SDL_GamepadAxis a) {
-        double t = SDL_GetGamepadAxis(g_pad, a) / 32767.0;
-        return t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
-    };
-    switch (s.kind) {
-    case K_AXIS: {
-        double v  = SDL_GetGamepadAxis(g_pad, (SDL_GamepadAxis)s.id) / 32768.0;
-        double dz = g_cfg.stickDeadzone / 100.0, a = fabs(v);
-        v = (a <= dz) ? 0.0 : (v < 0 ? -1.0 : 1.0) * std::min(1.0, (a - dz) / (1.0 - dz));
-        return 0.5 + 0.5 * v;
-    }
-    case K_TRIG:
-        return trig(s.id == 0 ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-    case K_TRIGCOMBINED:
-        return 0.5 + (trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) - trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) * 0.5;
-    default:
-        return 0.5;
-    }
-}
-
-static bool SrcButton(const Src& s) {
-    switch (s.kind) {
-    case K_BTN:
-        return SDL_GetGamepadButton(g_pad, (SDL_GamepadButton)s.id);
-    case K_TRIGBTN:
-        return SDL_GetGamepadAxis(g_pad, s.id == 0 ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
-                                                   : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
-               > g_cfg.triggerThreshold * 32767 / 100;
-    default:
-        return false;
-    }
-}
 
 template <bool W> class FakePadT : public DIT<W>::Device {
     using T = DIT<W>;
@@ -574,9 +698,9 @@ template <bool W> class FakePadT : public DIT<W>::Device {
     }
 
     // Diff the current state against the previous one and queue buffered events.
+    // Callers hold PadLock and have run SdlPoll() first (one SDL update per call).
     void Pump() {
         if (!bufSize) return;
-        SdlPoll();
         DIJOYSTATE2 cur; Fill(cur);
         if (!prevValid) { prev = cur; prevValid = true; return; }
         DWORD t = GetTickCount();
@@ -711,9 +835,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE Acquire() override   { Log("Acquire"); SdlPoll(); prevValid = false; return DI_OK; }
     HRESULT STDMETHODCALLTYPE Unacquire() override { StopRumble(); q.clear(); prevValid = false; return DI_OK; }
-    HRESULT STDMETHODCALLTYPE Poll() override      { SdlPoll(); Pump(); return DI_OK; }
+    HRESULT STDMETHODCALLTYPE Poll() override      { PadLock lock; SdlPoll(); Pump(); return DI_OK; }
 
     HRESULT STDMETHODCALLTYPE GetDeviceState(DWORD cb, LPVOID data) override {
+        PadLock lock;
         SdlPoll();
         static bool logged = false;
         if (!logged) { logged = true; Log("GetDeviceState: first call, size %lu", cb); }
@@ -727,6 +852,8 @@ public:
         if (!n) return E_POINTER;
         if (!bufSize) { *n = 0; return DIERR_NOTBUFFERED; }
         if (cb != sizeof(DIDEVICEOBJECTDATA) && cb != sizeof(DIDEVICEOBJECTDATA_DX3)) return DIERR_INVALIDPARAM;
+        PadLock lock;
+        SdlPoll();
         Pump();
         bool peek = (flags & DIGDD_PEEK) != 0;
         HRESULT hr = overflow ? DI_BUFFEROVERFLOW : DI_OK;
@@ -863,12 +990,12 @@ public:
         bool wantsPads = (type == DI8DEVCLASS_ALL || type == DI8DEVCLASS_GAMECTRL);
         if (!wantsPads) Log("EnumDevices: type %lu is not a pad query, fake pad not offered", type);
         if (wantsPads) {
-            SdlPoll();
+            bool have = PadConnected();
             bool ffOk = !(flags & DIEDFL_FORCEFEEDBACK) || PadHasRumble();
-            Log("EnumDevices: pad=%d alwaysPresent=%d ffOk=%d -> %s", g_pad ? 1 : 0,
+            Log("EnumDevices: pad=%d alwaysPresent=%d ffOk=%d -> %s", have ? 1 : 0,
                 g_cfg.alwaysPresent ? 1 : 0, ffOk ? 1 : 0,
-                ((g_pad || g_cfg.alwaysPresent) && ffOk) ? "reporting fake pad" : "NOT reporting fake pad");
-            if ((g_pad || g_cfg.alwaysPresent) && ffOk) {
+                ((have || g_cfg.alwaysPresent) && ffOk) ? "reporting fake pad" : "NOT reporting fake pad");
+            if ((have || g_cfg.alwaysPresent) && ffOk) {
                 typename T::DevInst i = { sizeof(i) };
                 i.guidInstance = i.guidProduct = GUID_FakePad;
                 i.dwDevType = DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8);
@@ -881,7 +1008,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetDeviceStatus(REFGUID g) override {
-        if (g == GUID_FakePad) { SdlPoll(); return (g_pad || g_cfg.alwaysPresent) ? DI_OK : S_FALSE; }
+        if (g == GUID_FakePad) { bool have = PadConnected(); return (have || g_cfg.alwaysPresent) ? DI_OK : S_FALSE; }
         return real->GetDeviceStatus(g);
     }
     HRESULT STDMETHODCALLTYPE RunControlPanel(HWND h, DWORD f) override { return real->RunControlPanel(h, f); }
@@ -915,6 +1042,12 @@ static HMODULE LoadRealDInput8() {
 // DLLs, ASI plugins), or code that belongs to no module at all (unpacked or
 // protected executables).
 static bool CallerIsGame(void* addr) {
+    // Calls made on the thread that is currently inside SDL init/poll are SDL's own,
+    // whatever module name SDL was loaded under.
+    if (g_sdlTid != 0 && g_sdlTid == GetCurrentThreadId()) {
+        Log("DirectInput8Create caller %p is on the SDL thread -> SDL, not wrapped", addr);
+        return false;
+    }
     HMODULE m = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -932,6 +1065,7 @@ static bool CallerIsGame(void* addr) {
 
 extern "C" HRESULT WINAPI DirectInput8Create(HINSTANCE h, DWORD ver, REFIID riid, LPVOID* out, LPUNKNOWN outer) {
     void* caller = CALLER_ADDRESS();
+    EnsureConfig();
     HMODULE real = LoadRealDInput8();
     if (!real) return E_FAIL;
 
@@ -958,7 +1092,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         g_self = h;
         GetModuleFileNameA(h, g_dir, MAX_PATH);
         if (char* s = strrchr(g_dir, '\\')) s[1] = 0;
-        LoadConfig();
+        // Config is loaded lazily (EnsureConfig), not here under the loader lock.
     }
     // No SDL_Quit on detach: running it under the loader lock is unsafe.
     return TRUE;
